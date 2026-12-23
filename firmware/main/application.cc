@@ -540,6 +540,11 @@ void Application::InitializeProtocol() {
             auto state = cJSON_GetObjectItem(root, "state");
             if (strcmp(state->valuestring, "start") == 0) {
                 Schedule([this, &board]() {
+                    if (GetDeviceState() == kDeviceStateListening &&
+                        listening_mode_ == kListeningModeManualStop) {
+                        ESP_LOGI(TAG, "Ignoring late TTS start during manual recording");
+                        return;
+                    }
                     aborted_ = false;
                     board.OnUserActivity();
                     SetDeviceState(kDeviceStateSpeaking);
@@ -988,7 +993,11 @@ void Application::HandleWakeWordDetectedEvent() {
 
 void Application::ContinueWakeWordInvoke(const std::string& wake_word, uint32_t generation) {
     // Check state again in case it was changed during scheduling
-    if (GetDeviceState() != kDeviceStateConnecting || !IsListeningRequestCurrent(generation)) {
+    // A LAN gateway already has its channel open while idle, so that path
+    // reaches this continuation without a Connecting transition.
+    const auto state = GetDeviceState();
+    if ((state != kDeviceStateConnecting && state != kDeviceStateIdle) ||
+        !IsListeningRequestCurrent(generation)) {
         listening_profile_ = ListeningProfileAfterStop(listening_profile_);
         return;
     }
@@ -1010,6 +1019,7 @@ void Application::ContinueWakeWordInvoke(const std::string& wake_word, uint32_t 
     }
 
     ESP_LOGI(TAG, "Wake word detected: %s", wake_word.c_str());
+    play_popup_on_listening_ = true;
 #if CONFIG_SEND_WAKE_WORD_DATA
     // Encode and send the wake word data to the server
     while (auto packet = audio_service_.PopWakeWordPacket()) {
@@ -1060,15 +1070,14 @@ void Application::HandleStateChangedEvent() {
             bool is_listening_source_running = is_raw_profile
                 ? audio_service_.IsRawCaptureRunning()
                 : audio_service_.IsAudioProcessorRunning();
-            if (play_popup_on_listening_ || !is_listening_source_running) {
+            const bool starting_capture = play_popup_on_listening_ || !is_listening_source_running;
+            if (starting_capture) {
                 // For auto mode, wait for playback queue to be empty before enabling mic capture
                 // This prevents audio truncation when STOP arrives late due to network jitter
                 if (listening_mode_ == kListeningModeAutoStop) {
                     audio_service_.WaitForPlaybackQueueEmpty();
                 }
                 
-                // Send the start listening command
-                protocol_->SendStartListening(listening_mode_);
                 if (is_raw_profile) {
                     audio_service_.EnableVoiceProcessing(false);
                     audio_service_.EnableRawCapture(true);
@@ -1085,6 +1094,11 @@ void Application::HandleStateChangedEvent() {
             // Disable wake word detection in listening mode
             audio_service_.EnableWakeWordDetection(false);
 #endif
+
+            // Announce recording after mode initialization and stopping the
+            // wake decoder. These can block; an earlier notification lets
+            // short commands arrive before the microphone is ready.
+            if (starting_capture) protocol_->SendStartListening(listening_mode_);
             
             // Play popup sound after ResetDecoder (in EnableVoiceProcessing) has been called
             if (play_popup_on_listening_) {

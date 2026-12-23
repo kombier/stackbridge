@@ -63,6 +63,7 @@ class Gateway:
     def __init__(self):
         self.esp32 = ESP32Manager()
         self._running = False
+        self.assistant = None
         self._http_runner: web.AppRunner | None = None
         # Phase 4.5 avatar: kept so load_avatar_set can stage payloads
         # against the same web.Application that serves /avatar_set/{id}.
@@ -201,6 +202,17 @@ class Gateway:
             self._mdns_advertiser = None
 
         self._running = True
+        assistant_config = os.getenv("STACKBRIDGE_CONFIG")
+        if assistant_config:
+            from .assistant.config import AssistantConfig
+            from .assistant.runtime import VoiceAssistant
+            self.assistant = VoiceAssistant(self, AssistantConfig.load(assistant_config))
+            try:
+                await self.assistant.start()
+                self.esp32.voice_assistant = self.assistant
+            except BaseException:
+                await self.stop()
+                raise
         logger.info(
             "Gateway started: WS on %s:%d, capture on %s:%d, vision_url=%s",
             host, ws_port, host, capture_port, self.vision_url,
@@ -208,6 +220,10 @@ class Gateway:
 
     async def stop(self) -> None:
         """Stop the gateway."""
+        self.esp32.voice_assistant = None
+        if self.assistant is not None:
+            await self.assistant.close()
+            self.assistant = None
         # Cancel any active pose-stream follower before the rest of the
         # shutdown sequence closes gateway-side services.
         try:

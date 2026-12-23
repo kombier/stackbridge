@@ -1,0 +1,22 @@
+{
+  "asr": {
+    "repo_id": "mlx-community/Qwen3-ASR-1.7B-bf16",
+    "revision": "e1f6c266914abc5a46e8756e02580f834a6cf8a7a4b96",
+    "directory": "qwen3-asr-1.7b-bf16"
+  },
+  "tts": {
+    "repo_id": "mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit",
+    "revision": "41d3337e8b7f2843a75841595fc14e4b9a7a4b96",
+    "directory": "qwen3-tts-1.7b-customvoice"
+  },
+  "tts_clone": {
+    "repo_id": "mlx-community/Qwen3-TTS-12Hz-1.7B-Base-8bit",
+    "revision": "e7dd0585652209fa0d7783659aad4e8a324de11c",
+    "directory": "qwen3-tts-1.7b-base-8bit"
+  },
+  "vad": {
+    "url": "https://raw.githubusercontent.com/snakers4/silero-vad/066409f3d9db45a30d21dfcbf9147826ffdd7052/src/silero_vad/data/silero_vad.onnx",
+    "sha256": "1a153a22f4509e292a94e67d6f9b85e8deb25b4988682b7e174c65279d8788e3",
+    "directory": "silero_vad.onnx"
+  }
+}

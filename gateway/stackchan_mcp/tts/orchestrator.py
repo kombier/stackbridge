@@ -703,6 +703,8 @@ async def send_pcm_stream(
     *,
     source_rate: int = DEVICE_SAMPLE_RATE,
     source_label: str = "stream",
+    device_id: str | None = None,
+    frame_observer: Callable[[bytes], None] | None = None,
 ) -> dict[str, Any]:
     """Encode and push PCM as it arrives from an async iterator.
 
@@ -760,7 +762,10 @@ async def send_pcm_stream(
         )
 
     # WebSocket protocol version gate (same reasoning as send_pcm_audio).
-    connection = getattr(gateway.esp32, "connection", None)
+    connection = (gateway.esp32.connection_for(device_id) if device_id is not None
+                  else getattr(gateway.esp32, "connection", None))
+    if device_id is not None and connection is None:
+        raise RuntimeError("Selected ESP32 device is not connected")
     proto_version = getattr(connection, "protocol_version", 1)
     if proto_version != 1:
         raise RuntimeError(
@@ -806,7 +811,7 @@ async def send_pcm_stream(
         DEVICE_SAMPLE_RATE, DEVICE_CHANNELS, opuslib.APPLICATION_VOIP
     )
 
-    tts_lock = getattr(gateway.esp32, "tts_lock", None)
+    tts_lock = _tts_lock_for_device(gateway.esp32, device_id)
     lock_ctx = tts_lock if tts_lock is not None else nullcontext()
 
     sent = 0
@@ -824,10 +829,12 @@ async def send_pcm_stream(
         if now < next_send_time:
             await asyncio.sleep(next_send_time - now)
         try:
-            await gateway.esp32.send_audio_frame(opus_frame)
+            await _send_audio_frame_for_device(gateway.esp32, opus_frame, device_id)
         except ConnectionError as exc:
             push_error = exc
             return False
+        if frame_observer is not None:
+            frame_observer(opus_frame)
         sent += 1
         # Advance the schedule from whichever is later: the previous
         # target (when we kept up — preserves the underlying 20 ms
@@ -846,7 +853,7 @@ async def send_pcm_stream(
 
     async with lock_ctx:
         try:
-            await gateway.esp32.send_tts_state("start")
+            await _send_tts_state_for_device(gateway.esp32, "start", device_id)
         except ConnectionError as exc:
             raise RuntimeError(
                 f"Device disconnected before TTS start notification: {exc}"
@@ -956,7 +963,7 @@ async def send_pcm_stream(
                     await _push(opus_frame)
         finally:
             try:
-                await gateway.esp32.send_tts_state("stop")
+                await _send_tts_state_for_device(gateway.esp32, "stop", device_id)
             except ConnectionError:
                 pass
 

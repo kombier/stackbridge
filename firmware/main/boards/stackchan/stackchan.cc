@@ -10,6 +10,8 @@
 #include "settings.h"
 #include "touch_gesture.h"
 #include "power_save_gate.h"
+#include "delegated_motion_timing.h"
+#include "servo_calibration.h"
 #include "led_strip.h"
 // Issue #79: servo driver is selectable at build time via Kconfig.
 //   - CONFIG_STACKCHAN_SERVO_SCSCL  (default): GPL-3.0 SCServo_lib
@@ -1146,9 +1148,8 @@ private:
     static constexpr int RECOMMENDED_PITCH_MIN = 5;   // M5Stack official docs
     static constexpr int RECOMMENDED_PITCH_MAX = 85;  // M5Stack official docs
 
-    // Issue #115: boot-time initialization target. Fall-safe neutral pose
-    // well clear of both mechanical end-stops, in the centre of the
-    // M5Stack-recommended 5..85° pitch range. Design follows the
+    // Boot target is near-horizontal on this calibrated device, at the
+    // lower edge of the M5Stack-recommended 5..85° range. Uses the
     // goHome() pattern in m5stack/StackChan
     // (apps/app_setup/workers/servo.cpp:144) and the 1-second
     // positioning timing established in mongonta0716/stackchan-arduino
@@ -1179,13 +1180,13 @@ private:
     // pitch_motion_.current_deg with BOOT_INIT_PITCH_DEG when the
     // pre-init ReadPos retries all fail. Without that seed, the
     // boot-init `WriteHeadAngles(0, 45, 4000)` interpolation would
-    // start from the struct-default `current_deg=0` (== pos=620 at
-    // deg=0, the lower mechanical end-stop) and walk WritePos calls
+    // start from the struct-default `current_deg=0` (the calibrated
+    // pitch-zero position) and walk WritePos calls
     // upward through end-stop-adjacent positions before reaching the
     // target, risking servo bus degradation if the SCS0009 wakes up
     // mid-sequence.
     static constexpr int BOOT_INIT_YAW_DEG = 0;
-    static constexpr int BOOT_INIT_PITCH_DEG = 45;
+    static constexpr int BOOT_INIT_PITCH_DEG = 5;
     // BOOT_INIT_MOVE_MS=3000: minimum duration of the Phase 0 climb.
     // Used as a floor so the boot-init `WriteHeadAngles(0, 45, X)`
     // always elapses at least this long — required on the PMIC OFF/ON
@@ -1218,8 +1219,13 @@ private:
     // lower bound (#121 Problem 2 + #141 verification).
     static constexpr int BOOT_INIT_TARGET_DEG_PER_SEC = 15;
 
+    // Loaded before servo startup; the factory firmware stores per-device
+    // home calibration in the same NVS namespace and keys.
+    static inline int yaw_zero_pos_ = 460;
+    static inline int pitch_zero_pos_ = 620;
+
     static int YawDegToPos(int deg) {
-        int pos = 460 + deg * 16 / 5;
+        int pos = yaw_zero_pos_ + deg * 16 / 5;
         if (pos < 0) pos = 0;
         if (pos > 1000) pos = 1000;
         return pos;
@@ -1229,12 +1235,7 @@ private:
         // Issue #80: defense-in-depth — clamp at the servo-write boundary so
         // motion-task interpolation and any other future caller cannot
         // bypass the input-layer clamp.
-        if (deg < SAFE_PITCH_MIN) deg = SAFE_PITCH_MIN;
-        if (deg > SAFE_PITCH_MAX) deg = SAFE_PITCH_MAX;
-        int pos = 620 + deg * 16 / 5;
-        if (pos < 0) pos = 0;
-        if (pos > 1000) pos = 1000;
-        return pos;
+        return CalibratedPitchToRaw(pitch_zero_pos_, deg);
     }
 
     static uint16_t clamp_u16(uint32_t v) {
@@ -1832,42 +1833,17 @@ private:
         void Tick() override {
             vTaskDelay(pdMS_TO_TICKS(MOTION_POLL_INTERVAL_MS));
 
-            // Per-axis update. Post-bus-frame quiet period is held INSIDE
-            // each axis's Dispatch() (WritePos) and PollReadMove()
-            // (ReadMove) atomically with the bus frame itself (no release
-            // / reacquire window where concurrent MCP callers could inject
-            // bus frames). yaw is configured with 10 ms via
-            // post_dispatch_quiet_gap_ms_ (the member name pre-dates the
-            // post-ReadMove path but the value applies symmetrically to
-            // both frame types); pitch is configured with 0 ms matching
-            // the PR #146 empirical model.
-            //
-            // Inter-axis quiet period coverage:
-            // - yaw Dispatch tick (WritePos): in-Dispatch 10 ms hold
-            //   provides inter-axis spacing before pitch_axis_.Update().
-            // - yaw PollReadMove tick (ReadMove): in-PollReadMove 10 ms
-            //   hold provides the same inter-axis spacing — prevents the
-            //   ReadMove -> WritePos 0 ms inter-frame sequence on the
-            //   shared SCS bus that Phase 2's per-axis grain would
-            //   otherwise expose (PR #146 had no such ordering because
-            //   dispatch and poll Tick phases were mutually exclusive).
-            // - yaw no-op tick: no yaw bus frame, no quiet period needed;
-            //   pitch_axis_.Update() runs immediately.
-            //
-            // Two-axis simultaneous dispatch (the necessary side of the
-            // PR #146 E2 / E4-cumulative hang trigger) remains
-            // structurally eliminated: yaw and pitch each take
-            // scs_bus_mutex_ in their own separate short-hold critical
-            // section inside Update(), and pitch_axis_.Update() runs
-            // only after yaw_axis_.Update() returns (i.e. after yaw's
-            // scs_bus_mutex_ hold has been released).
-            //
-            // No inter-axis vTaskDelay at this wrapper level: every yaw
-            // bus-frame-emitting branch already provides the 10 ms
-            // wall-clock spacing inside its in-Method hold. The 10 ms
-            // inter-frame budget also remains in the unchanged
-            // HostInterpolationMotionDriver::Tick path.
+            // Each transaction retains its bus turnaround gap. In addition,
+            // only one physical axis runs at a time; serializing UART writes
+            // alone does not serialize servo-internal motion.
             yaw_axis_.Update();
+            // The two servos share a supply and a half-duplex bus. A mutex
+            // gap alone still starts both motors together. Finish yaw before
+            // dispatching pitch so a diagonal cannot reproduce that trigger.
+            xSemaphoreTake(motion_mutex_, portMAX_DELAY);
+            const bool yaw_unsettled = yaw_motion_.moving;
+            xSemaphoreGive(motion_mutex_);
+            if (yaw_unsettled) return;
             pitch_axis_.Update();
         }
 
@@ -2027,6 +2003,11 @@ private:
                     return Dispatch(snapshot);
                 }
                 if (snapshot.moving) {
+                    const uint32_t now_ms = static_cast<uint32_t>(esp_timer_get_time() / 1000);
+                    // Do not spend a failure budget while the servo is still
+                    // executing its accepted bounded-speed motion internally.
+                    if (DelegatedMotionAwaitingDeadline(snapshot.dispatch_start_ms,
+                            snapshot.move_duration_ms + 150, now_ms)) return false;
                     PollReadMove(snapshot);
                 }
                 return false;
@@ -2078,7 +2059,9 @@ private:
                 live = motion_.request_token == snapshot.request_token;
                 xSemaphoreGive(motion_mutex_);
                 if (live) {
-                    result = scs_bus_.WritePos(servo_id_, pos, duration, 0);
+                    const uint16_t speed = DelegatedServoSpeed(
+                        deg_to_pos_(snapshot.start_deg), pos, duration);
+                    result = scs_bus_.WritePos(servo_id_, pos, 0, speed);
                     // Hold scs_bus_mutex_ across the post-WritePos quiet
                     // period atomically with the WritePos itself. Without
                     // this, releasing the mutex here would expose a
@@ -3570,7 +3553,31 @@ private:
         camera_->SetHMirror(false);
     }
 
-    bool servo_ok_ = false;
+    std::atomic<bool> servo_ok_{false};
+    i2c_master_dev_handle_t battery_monitor_ = nullptr;
+
+    // INA226 is on the battery rail, not the boosted 5 V servo output.
+    // Read raw voltage/shunt registers without changing its calibration.
+    void LogMotionPower() {
+        if (battery_monitor_ == nullptr) return;
+        uint8_t reg = 1;
+        uint8_t data[4] = {};
+        // Registers are 16-bit; use separate addressed reads (no assumed
+        // register auto-increment across words).
+        esp_err_t a = i2c_master_transmit_receive(battery_monitor_, &reg, 1, data, 2, 20);
+        reg = 2;
+        esp_err_t b = i2c_master_transmit_receive(battery_monitor_, &reg, 1, data + 2, 2, 20);
+        if (a != ESP_OK || b != ESP_OK) {
+            ESP_LOGW(TAG, "Motion battery monitor read failed: %s/%s", esp_err_to_name(a), esp_err_to_name(b));
+            return;
+        }
+        const int shunt = static_cast<int16_t>((data[0] << 8) | data[1]);
+        const int bus = (data[2] << 8) | data[3];
+        // TI INA226: bus LSB 1.25 mV, shunt LSB 2.5 uV.
+        // M5Stack power-board schematic: R18 = 10 milliohms.
+        ESP_LOGI(TAG, "Motion battery: %.3f V, %.2f mA (signed, battery rail)",
+                 bus * 0.00125, shunt * 0.25);
+    }
     bool rgb_ok_ = false;
     static constexpr uint8_t RGB_LED_COUNT = 12;  // StackChan base has 12 WS2812C
     static constexpr uint8_t RGB_DATA_PIN  = 13;  // PY32 expander pin (not ESP32 GPIO)
@@ -3614,8 +3621,21 @@ private:
         // than the previous "all-void, hope it stuck" version.
         bool ok_dir   = io_expander_->SetDirection(0, true);
         bool ok_pull  = io_expander_->SetPullMode(0, true);
+        // ESP32 resets do not reset the PY32 output latch or the SCS0009.
+        // Remove VM power before the first bus operation so a previously
+        // unresponsive servo can recover without a manual PMIC power cycle.
+        bool ok_off = io_expander_->DigitalWrite(0, false);
+        uint8_t off_low = 0xff;
+        if (!ok_dir || !ok_pull || !ok_off ||
+            !io_expander_->ReadOutputLow(&off_low) || (off_low & 0x01)) {
+            ESP_LOGE(TAG, "Servo power-off verification failed; skipping startup");
+            return;
+        }
+#if CONFIG_STACKCHAN_HEAD_MOTION_ENABLED
+        ESP_LOGI(TAG, "Servo VM power off confirmed; holding for 2000 ms");
+        vTaskDelay(pdMS_TO_TICKS(2000));
         bool ok_write = io_expander_->DigitalWrite(0, true);
-        vTaskDelay(pdMS_TO_TICKS(200));
+        vTaskDelay(pdMS_TO_TICKS(350));
 
         if (!ok_dir || !ok_pull || !ok_write) {
             const char* failed = "?";
@@ -3644,6 +3664,10 @@ private:
             ESP_LOGW(TAG, "Servo power writes OK, but readback verify failed "
                           "(can't confirm VM EN level)");
         }
+
+#else
+        ESP_LOGI(TAG, "Display-only mode: servo VM power verified OFF");
+#endif
 
         // ---- RGB strip init (12x WS2812C on the StackChan base) ----
         // The data line is on PY32 pin 13 (not an ESP32 GPIO); the PY32
@@ -3680,6 +3704,14 @@ private:
         rgb_ok_ = true;
         ESP_LOGI(TAG, "RGB strip READY (%d WS2812C via PY32 pin %d, all cleared)",
                  RGB_LED_COUNT, RGB_DATA_PIN);
+        i2c_device_config_t monitor_cfg = {};
+        monitor_cfg.dev_addr_length = I2C_ADDR_BIT_LEN_7;
+        monitor_cfg.device_address = 0x41;
+        monitor_cfg.scl_speed_hz = 100000;
+        if (i2c_master_bus_add_device(i2c_bus_, &monitor_cfg, &battery_monitor_) != ESP_OK) {
+            battery_monitor_ = nullptr;
+        }
+        LogMotionPower();
     }
 
     // Helpers for the LED MCP tools below. Centralised so the parsing/
@@ -3727,6 +3759,17 @@ private:
     }
 
     void InitializeServo() {
+#if !CONFIG_STACKCHAN_HEAD_MOTION_ENABLED
+        ESP_LOGI(TAG, "Display-only mode: servo initialization and boot motion disabled");
+        return;
+#endif
+        Settings settings("servo", false);
+        int yaw_zero = settings.GetInt("zero_pos_1", 460);
+        int pitch_zero = settings.GetInt("zero_pos_2", 620);
+        yaw_zero_pos_ = (yaw_zero >= 0 && yaw_zero <= 1000) ? yaw_zero : 460;
+        pitch_zero_pos_ = (pitch_zero >= 0 && pitch_zero <= 1000) ? pitch_zero : 620;
+        ESP_LOGI(TAG, "Servo home calibration: yaw_zero=%d pitch_zero=%d",
+                 yaw_zero_pos_, pitch_zero_pos_);
         ESP_LOGI(TAG, "Init SCS0009 servo bus (UART%d, baud=%d, tx=%d, rx=%d)",
                  SERVO_UART_NUM, SERVO_BAUDRATE, SERVO_TX_PIN, SERVO_RX_PIN);
 #if CONFIG_STACKCHAN_SERVO_FEETECH
@@ -3824,7 +3867,7 @@ private:
             // holds because it is purely informational and not on the
             // timing-critical path. If a `ReadPos` value lands close
             // to a previous session's commanded target (e.g. raw pitch
-            // near 620 for pitch=0 deg), the snap was likely still in
+            // near the calibrated pitch zero), the snap was likely still in
             // progress and the hold is expected to truncate it; if a
             // `ReadPos` value is already at an end-stop or fails, the
             // hold for that boot is a no-op or skipped and a deeper
@@ -3881,10 +3924,8 @@ private:
                 // and let the subsequent interpolating boot-init climb
                 // to (yaw=0, pitch=45) drive the head back into the
                 // safe range through the existing speed-limited path.
-                constexpr int PITCH_SAFE_RAW_MIN =
-                    620 + SAFE_PITCH_MIN * 16 / 5;  // raw 620 at deg=0
-                constexpr int PITCH_SAFE_RAW_MAX =
-                    620 + SAFE_PITCH_MAX * 16 / 5;  // raw 901 at deg=88
+                const int PITCH_SAFE_RAW_MIN = PitchDegToPos(SAFE_PITCH_MIN);
+                const int PITCH_SAFE_RAW_MAX = PitchDegToPos(SAFE_PITCH_MAX);
                 if (pitch_pos_actual >= PITCH_SAFE_RAW_MIN &&
                     pitch_pos_actual <= PITCH_SAFE_RAW_MAX) {
                     int pitch_hold_r = scs_bus_.WritePos(
@@ -3940,7 +3981,7 @@ private:
             // motion state for the upcoming interpolating boot-init
             // climb.
             if (yaw_pos_actual >= 0) {
-                yaw_motion_.current_deg = (yaw_pos_actual - 460) * 5 / 16;
+                yaw_motion_.current_deg = (yaw_pos_actual - yaw_zero_pos_) * 5 / 16;
                 ESP_LOGI(TAG, "Restored yaw_motion_.current_deg=%d from ReadPos=%d",
                          yaw_motion_.current_deg, yaw_pos_actual);
             } else {
@@ -3957,7 +3998,7 @@ private:
                          BOOT_READPOS_MAX_ATTEMPTS, BOOT_INIT_YAW_DEG);
             }
             if (pitch_pos_actual >= 0) {
-                int restored_pitch = (pitch_pos_actual - 620) * 5 / 16;
+                int restored_pitch = (pitch_pos_actual - pitch_zero_pos_) * 5 / 16;
                 // Issue #80: if the device booted with the head physically
                 // pushed below the safe range (e.g. previous unsafe firmware
                 // or manual handling), don't carry that negative starting
@@ -3972,9 +4013,9 @@ private:
                 // Issue #138: seed pitch current_deg to BOOT_INIT_PITCH_DEG.
                 // Without this, the boot-init `WriteHeadAngles(0, 45, 4000)`
                 // interpolation below would start from the struct-default
-                // `current_deg=0` (== pos=620 at deg=0, the lower mechanical
-                // end-stop) and walk WritePos calls upward (pos=620, 623,
-                // 626, ...) through end-stop-adjacent positions before
+                // `current_deg=0` (the calibrated pitch-zero position)
+                // and walk WritePos calls upward through
+                // end-stop-adjacent positions before
                 // reaching the target -- risking servo bus degradation if
                 // the SCS0009 wakes up mid-sequence. Seeding to
                 // BOOT_INIT_PITCH_DEG makes the subsequent interpolation a
@@ -4115,7 +4156,11 @@ private:
             // is 0 there; the wait exits well before this deadline
             // regardless).
             TickType_t boot_init_safety_deadline =
-                boot_init_min_deadline + pdMS_TO_TICKS(2000);
+                boot_init_min_deadline + pdMS_TO_TICKS(2000
+#if CONFIG_STACKCHAN_SERVO_DELEGATED_MOTION
+                    + phase0_duration_ms  // the second axis runs after the first
+#endif
+                );
             while ((int32_t)(xTaskGetTickCount() -
                              boot_init_min_deadline) < 0) {
                 vTaskDelay(pdMS_TO_TICKS(50));
@@ -4195,7 +4240,7 @@ private:
             // restored-or-seeded by Phase 2. That is safer than issuing
             // additional boot-time WritePos commands on a degraded bus.
             if (post_yaw_pos >= 0) {
-                int actual_yaw_deg = (post_yaw_pos - 460) * 5 / 16;
+                int actual_yaw_deg = (post_yaw_pos - yaw_zero_pos_) * 5 / 16;
                 xSemaphoreTake(motion_mutex_, portMAX_DELAY);
                 if (yaw_motion_.current_deg != actual_yaw_deg) {
                     int prev_yaw_deg = yaw_motion_.current_deg;
@@ -4243,7 +4288,7 @@ private:
                          "and marking position unknown for delegated no-op gate");
             }
             if (post_pitch_pos >= 0) {
-                int actual_pitch_deg = (post_pitch_pos - 620) * 5 / 16;
+                int actual_pitch_deg = (post_pitch_pos - pitch_zero_pos_) * 5 / 16;
                 if (actual_pitch_deg < SAFE_PITCH_MIN) actual_pitch_deg = SAFE_PITCH_MIN;
                 if (actual_pitch_deg > SAFE_PITCH_MAX) actual_pitch_deg = SAFE_PITCH_MAX;
                 xSemaphoreTake(motion_mutex_, portMAX_DELAY);
@@ -4569,6 +4614,16 @@ private:
             publish_after_bus_attempt(pre_bus_state);
             // Real bus write attempted; ok is governed by yaw_ok/pitch_ok.
             log_result(ExitKind::kBusAction);
+            if (!yaw_enabled && !pitch_enabled && (!result.yaw_ok || !result.pitch_ok)
+                && io_expander_ != nullptr) {
+                // A lost serial bus cannot confirm torque-off. Remove VM
+                // independently and inhibit further motion until reboot.
+                const bool off = io_expander_->DigitalWrite(0, false);
+                uint8_t output = 0xff;
+                const bool confirmed = off && io_expander_->ReadOutputLow(&output) && !(output & 1);
+                servo_ok_ = false;
+                ESP_LOGE(TAG, "Servo torque-off unconfirmed; VM cutoff confirmed=%d; motion disabled until reboot", confirmed);
+            }
             xSemaphoreGive(scs_bus_mutex_);
             return result;
         }
@@ -4761,6 +4816,8 @@ private:
             ESP_LOGW(TAG, "WriteHeadAngles skipped: servo not initialized");
             return;
         }
+        pitch_deg = std::clamp(pitch_deg, kSafePitchMinDeg,
+                              kSafePitchMaxDeg);
         if (!TakeMotionMutexAfterTorqueEngaged()) {
             return;
         }
@@ -4770,6 +4827,10 @@ private:
         }
         motion_driver_->StartMove(yaw_deg, pitch_deg, duration_ms,
                                   prefer_linear);
+        // A short trajectory can begin and finish inside one servo tick.
+        // Invalidate the old idle interval on every request, including when
+        // torque was already engaged, so it cannot release the next move.
+        idle_timer_reset_pending_.store(true, std::memory_order_release);
         xSemaphoreGive(motion_mutex_);
     }
 
@@ -4779,6 +4840,8 @@ private:
             return;
         }
         int safe_speed = speed_dps;
+        pitch_deg = std::clamp(pitch_deg, kSafePitchMinDeg,
+                              kSafePitchMaxDeg);
         if (safe_speed <= 0) {
             safe_speed = DEFAULT_SPEED_DPS;
         } else if (safe_speed < MIN_STEP_SAFE_SPEED_DPS) {
@@ -4805,7 +4868,9 @@ private:
         uint32_t duration_ms = std::max<uint32_t>(
             MOTION_TICK_MS,
             static_cast<uint32_t>(max_delta) * 1000U / static_cast<uint32_t>(safe_speed));
-        WriteHeadAngles(yaw_deg, pitch_deg, duration_ms);
+        // An explicit angular speed needs a wall-clock trajectory. Spring
+        // animation time may stretch under concurrent wake-model inference.
+        WriteHeadAngles(yaw_deg, pitch_deg, duration_ms, true);
     }
 
     // Servo wobble: yaw -A -> +A -> -A -> 0. Each step is dispatched only
@@ -4848,8 +4913,8 @@ private:
         // Preserve the current pitch through the wobble sequence; only the
         // yaw axis is animated. A hardcoded `target_pitch = 0` on every
         // step would command the SCS0009 pitch axis toward the lower
-        // end-stop (raw pos ~620 ≈ pitch 0°) on a device whose standard
-        // rest pose is BOOT_INIT_PITCH_DEG=45°, accelerating #165
+        // end-stop (the calibrated pitch-zero position) on a device whose standard
+        // rest pose is above that zero, accelerating #165
         // cumulative WritePos protection-mode onset within a single
         // STROKE gesture. Direct field read is safe here because
         // motion_mutex_ is already held (see contract above). #175.
@@ -4911,12 +4976,18 @@ private:
     }
 
     void ServoTaskMain() {
+        uint32_t last_power_ms = 0;
         while (true) {
             if (!servo_ok_ || motion_driver_ == nullptr) {
                 vTaskDelay(pdMS_TO_TICKS(MOTION_TICK_MS));
                 continue;
             }
             motion_driver_->Tick();
+            const uint32_t now = static_cast<uint32_t>(esp_timer_get_time() / 1000);
+            if (motion_driver_->IsMoving() && now - last_power_ms >= 200) {
+                last_power_ms = now;
+                LogMotionPower();
+            }
             MaybeAutoReleaseTorque();
             ServoWobbleStepAdvance();
             taskYIELD();
@@ -6391,7 +6462,10 @@ private:
         // spot) above, plus Issue #80 / #98.
         mcp_server.AddTool(
             "self.robot.set_head_angles",
-            "Set the head angles of the robot. yaw: horizontal (-90 to 90). pitch: vertical. M5Stack-recommended operating range is 5 to 85 degrees per https://docs.m5stack.com/en/StackChan (\"Motion Angle Notice\"). The firmware also accepts values up to 88 degrees (the hard clamp guards against the audible sub-stall observed at pitch=89 on real hardware), but values outside 5-85 degrees are not officially endorsed and may stress the servo over time. Requests below 0 degrees or above 88 degrees are silently clamped with an ESP_LOGW. Optional speed_dps: angular speed in degrees per second. If omitted or zero, the existing duration-based default applies; positive values below 15 dps are clamped to the step-safe floor. See README \"Hardware safety notes\".",
+            "Set head angles. yaw is horizontal (-90 to 90), pitch is vertical. "
+            "Pitch uses this device\'s calibrated horizontal reference and the 5..85 degree recommended range. "
+            "Query get_head_angles for pitch_min/pitch_max; the result reports yaw_target/pitch_target. "
+            "Optional speed_dps is angular speed; positive values below 15 are clamped to 15.",
             // Pitch schema range is intentionally permissive across the
             // entire `int` value range (std::numeric_limits<int>::min/max):
             // the authoritative Tier 1 enforcement lives in the handler
@@ -6418,6 +6492,13 @@ private:
                 int yaw = properties["yaw"].value<int>();
                 int pitch = properties["pitch"].value<int>();
                 int speed_dps = properties["speed_dps"].value<int>();
+#if !CONFIG_STACKCHAN_HEAD_MOTION_ENABLED
+                cJSON* disabled = cJSON_CreateObject();
+                cJSON_AddBoolToObject(disabled, "motion_enabled", false);
+                cJSON_AddBoolToObject(disabled, "servo_init_ok", false);
+                cJSON_AddStringToObject(disabled, "error", "Head motion is disabled in this display-only build.");
+                return disabled;
+#endif
                 // Issue #80 / #98: two-tier pitch guard.
                 //
                 // Tier 1 (hard clamp): silently clamp to [SAFE_PITCH_MIN,
@@ -6425,15 +6506,17 @@ private:
                 // again at the servo-write boundary (defense-in-depth);
                 // doing it here lets us log the original out-of-range
                 // value. See the SAFE_PITCH_MIN/MAX comment block above.
-                if (pitch < SAFE_PITCH_MIN) {
+                const int safe_pitch_min = kSafePitchMinDeg;
+                const int safe_pitch_max = kSafePitchMaxDeg;
+                if (pitch < safe_pitch_min) {
                     ESP_LOGW(TAG, "set_head_angles: pitch=%d below SAFE_PITCH_MIN=%d, clamping (servo end-stop protection)",
-                             pitch, SAFE_PITCH_MIN);
-                    pitch = SAFE_PITCH_MIN;
+                             pitch, safe_pitch_min);
+                    pitch = safe_pitch_min;
                 }
-                if (pitch > SAFE_PITCH_MAX) {
+                if (pitch > safe_pitch_max) {
                     ESP_LOGW(TAG, "set_head_angles: pitch=%d above SAFE_PITCH_MAX=%d, clamping (servo end-stop protection)",
-                             pitch, SAFE_PITCH_MAX);
-                    pitch = SAFE_PITCH_MAX;
+                             pitch, safe_pitch_max);
+                    pitch = safe_pitch_max;
                 }
                 // Tier 2 (recommended-range soft signal): inside the hard
                 // clamp but outside the M5Stack-documented operating
@@ -6460,9 +6543,11 @@ private:
                     xSemaphoreGive(motion_mutex_);
                 }
                 ESP_LOGI(TAG, "set_head_angles: yaw=%d (pos=%d) motion_started=%d, pitch=%d (pos=%d) motion_started=%d, uart=%d, servo_ok=%d",
-                         yaw, yaw_pos, yaw_motion_started, pitch, pitch_pos, pitch_motion_started, (int)SERVO_UART_NUM, servo_ok_);
+                         yaw, yaw_pos, yaw_motion_started, pitch, pitch_pos, pitch_motion_started, (int)SERVO_UART_NUM, servo_ok_.load());
                 cJSON* root = cJSON_CreateObject();
                 cJSON_AddBoolToObject(root, "servo_init_ok", servo_ok_);
+                cJSON_AddNumberToObject(root, "yaw_target", yaw);
+                cJSON_AddNumberToObject(root, "pitch_target", pitch);
                 cJSON_AddNumberToObject(root, "uart_num", (int)SERVO_UART_NUM);
                 cJSON_AddNumberToObject(root, "yaw_pos", yaw_pos);
                 cJSON_AddNumberToObject(root, "pitch_pos", pitch_pos);
@@ -6527,6 +6612,7 @@ private:
             "self.robot.get_head_angles",
             "Get the current head angles (yaw, pitch) of the robot in degrees. "
             "Returns {\"yaw\":N,\"pitch\":N} on success; "
+            "during motion returns {\"yaw\":null,\"pitch\":null,\"moving\":true,\"retry_after_ms\":200}; "
             "on persistent ReadPos failure returns "
             "{\"yaw\":null,\"pitch\":null,\"error\":...,\"servo_ok\":bool,"
             "\"yaw_attempts\":N,\"pitch_attempts\":N}.",
@@ -6548,6 +6634,20 @@ private:
                 int pitch_pos = -1;
                 int yaw_attempts = 0;
                 int pitch_attempts = 0;
+                bool moving = false;
+                if (motion_mutex_ != nullptr) {
+                    xSemaphoreTake(motion_mutex_, portMAX_DELAY);
+                    moving = yaw_motion_.moving || pitch_motion_.moving;
+                    xSemaphoreGive(motion_mutex_);
+                }
+                if (moving) {
+                    cJSON* pending = cJSON_CreateObject();
+                    cJSON_AddNullToObject(pending, "yaw");
+                    cJSON_AddNullToObject(pending, "pitch");
+                    cJSON_AddBoolToObject(pending, "moving", true);
+                    cJSON_AddNumberToObject(pending, "retry_after_ms", 200);
+                    return pending;
+                }
                 if (servo_ok_) {
                     xSemaphoreTake(scs_bus_mutex_, portMAX_DELAY);
                     for (int i = 0; i < kReadPosRetryMax; i++) {
@@ -6572,9 +6672,11 @@ private:
                 cJSON* root = cJSON_CreateObject();
                 const bool yaw_ok = yaw_pos >= 0;
                 const bool pitch_ok = pitch_pos >= 0;
+                cJSON_AddNumberToObject(root, "pitch_min", kSafePitchMinDeg);
+                cJSON_AddNumberToObject(root, "pitch_max", kSafePitchMaxDeg);
                 if (yaw_ok && pitch_ok) {
-                    int yaw = (yaw_pos - 460) * 5 / 16;
-                    int pitch = (pitch_pos - 620) * 5 / 16;
+                    int yaw = (yaw_pos - yaw_zero_pos_) * 5 / 16;
+                    int pitch = (pitch_pos - pitch_zero_pos_) * 5 / 16;
                     cJSON_AddNumberToObject(root, "yaw", yaw);
                     cJSON_AddNumberToObject(root, "pitch", pitch);
                 } else {
@@ -6589,6 +6691,11 @@ private:
                              servo_ok_ ? 1 : 0);
                     cJSON_AddStringToObject(root, "error", err);
                     cJSON_AddBoolToObject(root, "servo_ok", servo_ok_);
+#if CONFIG_STACKCHAN_HEAD_MOTION_ENABLED
+                    cJSON_AddBoolToObject(root, "motion_enabled", true);
+#else
+                    cJSON_AddBoolToObject(root, "motion_enabled", false);
+#endif
                     cJSON_AddNumberToObject(root, "yaw_attempts", yaw_attempts);
                     cJSON_AddNumberToObject(root, "pitch_attempts", pitch_attempts);
                 }

@@ -1,0 +1,17 @@
+{
+  "asr": {
+    "engine": "mlx-audio",
+    "model": "mlx-community/Qwen3-ASR-1.7B-bf16",
+    "revision": "e1f6c266914abc5a46e8756e02580f834a6cf8a7a4b96",
+    "language": "Chinese",
+    "vad_required": true
+  },
+  "tts": {
+    "engine": "mlx-audio",
+    "model": "mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-8bit",
+    "revision": "41d3337e8b7f2843a75841595fc14e4b9a7a4b96",
+    "speaker": "Serena",
+    "language": "Chinese",
+    "streaming_interval": 0.32
+  }
+}

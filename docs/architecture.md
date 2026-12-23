@@ -94,6 +94,15 @@ the background with bounded backoff from 5 seconds up to 60 seconds.
 Intentional device-side closes, such as ending a listening session, do not
 schedule this reconnect loop.
 
+## StackBridge local assistant
+
+This fork adds an opt-in local voice assistant using the existing audio transport,
+avatar and hardware tools. VAD and orchestration run in the gateway, MLX speech
+models run in an isolated worker, and a sidecar in the existing Hermes environment
+uses its authenticated native gateway. Telegram and the robot share the selected
+conversation route. See [the voice assistant guide](voice-assistant.md) for setup,
+commands, runtime boundaries and verification.
+
 ## Phase roadmap
 
 - **Phase 0**: stdio MCP shell, ESP32 WebSocket bridge, tool routing → done
@@ -101,4 +110,4 @@ schedule this reconnect loop.
 - **Phase 2**: HTTP camera capture → done
 - **Phase 3**: avatar, blink, mouth, touch (Si12T), gesture (TAP/STROKE) → done
 - **Phase 4**: 12x WS2812C base RGB LEDs via PY32 IO expander → done
-- **Phase 5** (planned): Opus audio stream (STT / TTS pipeline)
+- **Phase 5**: local STT / TTS voice assistant and Hermes integration → touch-driven display mode in this fork; voice wake and head motors are disabled. Physical touch, human speech and phone UI remain manual acceptance checks.

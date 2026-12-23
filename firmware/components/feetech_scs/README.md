@@ -37,6 +37,14 @@ back to upstream as an Issue/PR once real-device validation is complete:
 The `LICENSE` file remains verbatim from upstream — MIT license
 attribution is preserved.
 
+The StackBridge worktree also resynchronizes fragmented status packets,
+validates the returned servo error byte and checksum, allows up to 50 ms for
+a reply, and retains a 10 ms turnaround gap for each read/write transaction.
+The independent packet parser has host tests under `firmware/host_test/`.
+Timeout logs report the received-byte count to distinguish silence from an
+invalid packet. These transport changes alone have **not** resolved this
+device's continuous-motion failure; real-device acceptance remains required.
+
 ## Why vendored
 
 The upstream project is currently in provisional release state. Vendoring a

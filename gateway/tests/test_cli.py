@@ -462,9 +462,13 @@ def test_check_port_bind_error_when_host_not_local() -> None:
     assert info.startswith("bind error:")
 
 
-def test_check_port_unresolvable_host_returns_bind_error() -> None:
+def test_check_port_unresolvable_host_returns_bind_error(monkeypatch) -> None:
     """``getaddrinfo`` failure is reported as a bind error, not a crash."""
-    # ``.invalid`` is reserved by RFC 6761 and never resolves.
+    # A local DNS proxy may synthesize addresses even for .invalid; test the failure itself.
+    def unresolved(*args, **kwargs):
+        raise socket.gaierror(socket.EAI_NONAME, "name not known")
+
+    monkeypatch.setattr(socket, "getaddrinfo", unresolved)
     available, info = _check_port("nonexistent.invalid", 0)
     assert available is False
     assert info is not None

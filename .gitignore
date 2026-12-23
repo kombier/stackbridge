@@ -15,6 +15,11 @@ venv/
 AGENTS.local.md
 CLAUDE.md
 
+# Device firmware and configuration backups
+/backups/
+/runtime/
+/speech/.venv/
+
 # Captures (user photos)
 captures/
 *.jpg

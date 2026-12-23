@@ -1,0 +1,14 @@
+[project]
+name = "stackbridge-speech"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    # 0.6.x full-text prefill produces unrelated speech with the pinned Mandarin model.
+    # Recheck speech/verify_tts.py before upgrading this baseline.
+    "mlx-audio==0.5.9",
+    "mlx==0.32.4",
+    "transformers==5.22.1",
+    "soundfile>=0.14,<0.15",
+    "scipy>=1.18,<2",
+    "cn2an>=0.5,<0.6",
+]

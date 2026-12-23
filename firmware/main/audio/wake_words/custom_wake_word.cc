@@ -8,6 +8,8 @@
 #include <esp_mn_models.h>
 #include <esp_mn_speech_commands.h>
 #include <cJSON.h>
+#include <algorithm>
+#include <cstring>
 
 #define TAG "CustomWakeWord"
 
@@ -16,6 +18,7 @@ CustomWakeWord::CustomWakeWord()
 }
 
 CustomWakeWord::~CustomWakeWord() {
+    if (speech_activity_ != nullptr) vad_destroy(speech_activity_);
     if (multinet_model_data_ != nullptr && multinet_ != nullptr) {
         multinet_->destroy(multinet_model_data_);
         multinet_model_data_ = nullptr;
@@ -116,11 +119,35 @@ bool CustomWakeWord::Initialize(AudioCodec* codec, srmodel_list_t* models_list) 
     }
 
     multinet_ = esp_mn_handle_from_name(mn_name_);
+    if (multinet_ == nullptr) {
+        ESP_LOGE(TAG, "Unsupported MultiNet model: %s", mn_name_);
+        return false;
+    }
+    // Memory-mapped MN6/MN7 resources must include the companion command
+    // model. The native loader otherwise tries fopen() with a null base path.
+    if ((strncmp(mn_name_, "mn6", 3) == 0 || strncmp(mn_name_, "mn7", 3) == 0) &&
+        esp_srmodel_filter(models_, "fst", nullptr) == nullptr) {
+        ESP_LOGE(TAG, "MultiNet requires the fst command resource");
+        return false;
+    }
+    ESP_LOGI(TAG, "Initializing MultiNet model %s, duration=%d ms", mn_name_, duration_);
     multinet_model_data_ = multinet_->create(mn_name_, duration_);
+    if (multinet_model_data_ == nullptr) {
+        ESP_LOGE(TAG, "Failed to create MultiNet model");
+        return false;
+    }
     multinet_->set_det_threshold(multinet_model_data_, threshold_);
+    speech_activity_ = vad_create(VAD_MODE_0);
+    if (speech_activity_ == nullptr) {
+        ESP_LOGE(TAG, "Failed to create wake command speech detector");
+        return false;
+    }
     esp_mn_commands_clear();
     for (int i = 0; i < commands_.size(); i++) {
-        esp_mn_commands_add(i + 1, commands_[i].command.c_str());
+        if (esp_mn_commands_add(i + 1, commands_[i].command.c_str()) != ESP_OK) {
+            ESP_LOGE(TAG, "Invalid wake command: %s", commands_[i].command.c_str());
+            return false;
+        }
     }
     esp_mn_commands_update();
     
@@ -133,6 +160,14 @@ void CustomWakeWord::OnWakeWordDetected(std::function<void(const std::string& wa
 }
 
 void CustomWakeWord::Start() {
+    std::lock_guard<std::mutex> lock(input_buffer_mutex_);
+    // Audio modes share the microphone. A partial decoder hypothesis from
+    // the previous idle interval must not survive recording or playback.
+    input_buffer_.clear();
+    silence_samples_ = 0;
+    if (multinet_model_data_ != nullptr && multinet_ != nullptr) {
+        multinet_->clean(multinet_model_data_);
+    }
     running_ = true;
 }
 
@@ -167,6 +202,24 @@ void CustomWakeWord::Feed(const std::vector<int16_t>& data) {
     while (input_buffer_.size() >= chunksize) {
         std::vector<int16_t> chunk(input_buffer_.begin(), input_buffer_.begin() + chunksize);
         StoreWakeWordData(chunk);
+
+        // MultiNet has a finite command window. Ambient speech must not
+        // consume the beginning of the next utterance's window. The native
+        // ESP-SR VAD marks a new utterance after 640 ms of silence; keep
+        // short pauses inside the user's complete wake phrase intact.
+        // MultiNet's 512-sample frame contains a complete 30 ms VAD frame.
+        if (speech_activity_ != nullptr && chunksize >= 480) {
+            const bool speech = vad_process(speech_activity_, chunk.data(), 16000, 30) == VAD_SPEECH;
+            if (speech) {
+                if (silence_samples_ >= 10240) {
+                    multinet_->clean(multinet_model_data_);
+                    ESP_LOGD(TAG, "Fresh wake command window after silence");
+                }
+                silence_samples_ = 0;
+            } else {
+                silence_samples_ = std::min(16000, silence_samples_ + chunksize);
+            }
+        }
         
         esp_mn_state_t mn_state = multinet_->detect(multinet_model_data_, chunk.data());
         

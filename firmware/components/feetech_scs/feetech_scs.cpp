@@ -5,6 +5,7 @@
  * Feetech SCS0009 datasheet. No code from the GPLv3 SCServo_lib is used.
  */
 #include "feetech_scs.h"
+#include "status_packet.h"
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <esp_log.h>
@@ -35,7 +36,36 @@ constexpr uint16_t HARD_POS_MAX = 1023;
 constexpr int16_t  HARD_PWM_ABS_MAX = 1023;
 
 // Bus response timeout. 1 Mbps × 8 bytes ≈ 80 µs; 20 ms is plenty.
-constexpr TickType_t RX_TIMEOUT = pdMS_TO_TICKS(20);
+constexpr TickType_t RX_TIMEOUT = pdMS_TO_TICKS(50);
+
+// Hold the caller's bus mutex through servo turnaround, including reads and
+// torque commands, not just motion-driver WritePos/ReadMove transactions.
+struct BusQuietGuard {
+    ~BusQuietGuard() { vTaskDelay(std::max<TickType_t>(1, pdMS_TO_TICKS(10))); }
+};
+
+int read_status(uart_port_t uart, uint8_t id, uint8_t size, uint8_t* out)
+{
+    feetech::StatusPacket packet(id, size);
+    feetech::ReceiveDiagnostics diagnostic;
+    const bool found = feetech::ReceiveStatusPacket(packet, size, RX_TIMEOUT,
+        [uart](uint8_t* bytes, size_t count, uint32_t wait) {
+            return uart_read_bytes(uart, bytes, count, wait);
+        }, []() { return static_cast<uint32_t>(xTaskGetTickCount()); }, diagnostic);
+    if (found) {
+        if (packet.Error() != 0) {
+            ESP_LOGW(TAG, "Servo %u reported status error 0x%02x", id, packet.Error());
+            return -1;
+        }
+        if (size) std::memcpy(out, packet.Data(), size);
+        return 0;
+    }
+    ESP_LOGW(TAG, "Servo %u reply timed out (payload=%u, bytes=%u, first=%02x %02x %02x %02x %02x %02x %02x %02x)",
+             id, size, static_cast<unsigned>(diagnostic.received), diagnostic.prefix[0], diagnostic.prefix[1],
+             diagnostic.prefix[2], diagnostic.prefix[3], diagnostic.prefix[4], diagnostic.prefix[5],
+             diagnostic.prefix[6], diagnostic.prefix[7]);
+    return -1;
+}
 
 uint8_t calc_checksum(const uint8_t* buf, size_t len)
 {
@@ -75,6 +105,7 @@ void FeetechScs::begin(uart_port_t uart, int baud, int tx_pin, int rx_pin)
 int FeetechScs::write_reg(uint8_t id, uint8_t addr, const uint8_t* data, uint8_t n)
 {
     if (!_ready) return -1;
+    BusQuietGuard quiet;
 
     // 0xFF 0xFF ID LEN INST ADDR PARAMS... CHK
     // LEN = (ADDR + PARAMS + CHK + INST) -> = n + 3
@@ -107,20 +138,14 @@ int FeetechScs::write_reg(uint8_t id, uint8_t addr, const uint8_t* data, uint8_t
     // not broadcasting. Broadcast (id=0xFE) does not get a reply.
     if (id == 0xFE) return 0;
 
-    uint8_t reply[6] = {};
-    int got          = uart_read_bytes(_uart, reply, sizeof(reply), RX_TIMEOUT);
-    if (got != (int)sizeof(reply))                  return -1;
-    if (reply[0] != 0xFF || reply[1] != 0xFF)       return -1;
-    if (reply[2] != id)                             return -1;
-    if (reply[3] != 2)                              return -1;
-    uint8_t exp_chk = static_cast<uint8_t>(~(reply[2] + reply[3] + reply[4]) & 0xFF);
-    if (reply[5] != exp_chk)                        return -1;
-    return 0;
+    return read_status(_uart, id, 0, nullptr);
 }
 
 int FeetechScs::read_reg(uint8_t id, uint8_t addr, uint8_t n, uint8_t* out)
 {
     if (!_ready || !out || n == 0) return -1;
+    if (n > 10) return -1;
+    BusQuietGuard quiet;
 
     // 0xFF 0xFF ID LEN(=4) INST(=2) ADDR N CHK
     uint8_t buf[8];
@@ -141,23 +166,7 @@ int FeetechScs::read_reg(uint8_t id, uint8_t addr, uint8_t n, uint8_t* out)
     // the comment there for the rationale.
     if (uart_wait_tx_done(_uart, pdMS_TO_TICKS(100)) != ESP_OK) return -1;
 
-    // Reply: 0xFF 0xFF ID LEN(=2+n) ERR DATA[n] CHK
-    const size_t reply_len = 6u + n;
-    uint8_t reply[16] = {};
-    if (reply_len > sizeof(reply)) return -1;
-    int got = uart_read_bytes(_uart, reply, reply_len, RX_TIMEOUT);
-    if (got != (int)reply_len)                            return -1;
-    if (reply[0] != 0xFF || reply[1] != 0xFF)             return -1;
-    if (reply[2] != id)                                   return -1;
-    if (reply[3] != static_cast<uint8_t>(n + 2))          return -1;
-
-    uint32_t sum = reply[2] + reply[3] + reply[4];
-    for (uint8_t i = 0; i < n; i++) sum += reply[5 + i];
-    uint8_t exp_chk = static_cast<uint8_t>(~sum & 0xFF);
-    if (reply[reply_len - 1] != exp_chk)                  return -1;
-
-    std::memcpy(out, &reply[5], n);
-    return 0;
+    return read_status(_uart, id, n, out);
 }
 
 int FeetechScs::WritePos(uint8_t id, uint16_t position, uint16_t time_ms, uint16_t speed)

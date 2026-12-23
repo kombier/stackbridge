@@ -51,6 +51,12 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+assistant = [
+    "numpy>=2,<3",
+    "onnxruntime>=1.23,<2",
+    "opuslib>=3,<4",
+    "uvicorn>=0.34,<1",
+]
 # Phase 4 TTS — see Issue #70.
 # Concrete engines (VOICEVOX, Irodori) consume these libraries:
 #   * httpx     — VOICEVOX / Irodori HTTP engine client
@@ -116,9 +122,12 @@ Issues = "https://github.com/kisaragi-mochi/stackchan-mcp/issues"
 
 [project.scripts]
 stackchan-mcp = "stackchan_mcp.cli:main"
+stackbridge = "stackchan_mcp.assistant.service:main"
+stackbridge-control = "stackchan_mcp.assistant.control:main"
 
 [dependency-groups]
 dev = [
+    "psutil>=7,<8",
     "pytest",
     "pytest-asyncio",
     "ruff>=0.15.12",

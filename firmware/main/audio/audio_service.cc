@@ -194,12 +194,16 @@ void AudioService::Stop() {
     audio_queue_cv_.notify_all();
 }
 
-bool AudioService::ReadAudioData(std::vector<int16_t>& data, int sample_rate, int samples) {
+void AudioService::EnsureInputEnabled() {
     if (!codec_->input_enabled()) {
         esp_timer_stop(audio_power_timer_);
         esp_timer_start_periodic(audio_power_timer_, AUDIO_POWER_CHECK_INTERVAL_MS * 1000);
         codec_->EnableInput(true);
     }
+}
+
+bool AudioService::ReadAudioData(std::vector<int16_t>& data, int sample_rate, int samples) {
+    EnsureInputEnabled();
 
     if (codec_->input_sample_rate() != sample_rate) {
         data.resize(samples * codec_->input_sample_rate() / sample_rate * codec_->input_channels());
@@ -804,6 +808,9 @@ void AudioService::EnableVoiceProcessing(bool enable) {
 
         /* We should make sure no audio is playing */
         ResetDecoder();
+        // Power the ADC before announcing recording or running its warm-up.
+        // Waiting until ReadAudioData opens it wastes the warm-up while off.
+        EnsureInputEnabled();
         audio_input_need_warmup_ = true;
         // Reset input resampler to clear cached data from previous mode (e.g. WakeWord)
         // This prevents buffer overflow when switching between different feed sizes
@@ -832,6 +839,7 @@ void AudioService::EnableRawCapture(bool enable) {
         xEventGroupClearBits(event_group_, AS_EVENT_AUDIO_PROCESSOR_RUNNING);
 
         ResetDecoder();
+        EnsureInputEnabled();
         audio_input_need_warmup_ = true;
         {
             std::lock_guard<std::mutex> lock(input_resampler_mutex_);
@@ -945,6 +953,13 @@ void AudioService::CheckAndUpdateAudioPowerState() {
 
 void AudioService::SetModelsList(srmodel_list_t* models_list) {
     models_list_ = models_list;
+
+#if CONFIG_WAKE_WORD_DISABLED
+    // Respect the selected activation mode even when a previously flashed
+    // assets partition still contains a WakeNet or MultiNet model.
+    wake_word_.reset();
+    return;
+#endif
 
 #if CONFIG_IDF_TARGET_ESP32S3 || CONFIG_IDF_TARGET_ESP32P4
     if (esp_srmodel_filter(models_list_, ESP_MN_PREFIX, NULL) != nullptr) {

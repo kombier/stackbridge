@@ -1110,6 +1110,13 @@ choice STACKCHAN_SERVO_DRIVER
             period. Scheduled for removal in Phase B of the migration.
 endchoice
 
+config STACKCHAN_HEAD_MOTION_ENABLED
+    bool "Enable StackChan head motors"
+    default y
+    help
+        Disable for a display-only assistant. The servo power rail stays off,
+        the motion task is not started, and boot does not command a home move.
+
 config STACKCHAN_SERVO_DELEGATED_MOTION
     bool "Use SCS0009 delegated motion timing"
     default n

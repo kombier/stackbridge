@@ -556,6 +556,7 @@ class ESP32Manager:
         # and protocol details.
         self._audio_hook_url: str = ""
         self._audio_hook_token: str = ""
+        self.voice_assistant = None
         # session_id (when device-driven listen has the recording slot
         # open) or None. Storing the session_id rather than a plain bool
         # lets the per-handler disconnect cleanup confirm it still owns
@@ -905,6 +906,8 @@ class ESP32Manager:
                     # listen() on protocol_version=1 so v2/v3 frames
                     # cannot reach this point with recording active.
                     await handle_audio_frame(message, session_id)
+                    if self.voice_assistant is not None:
+                        self.voice_assistant.on_audio(message, session_id, device_id)
                     continue
 
                 try:
@@ -975,6 +978,9 @@ class ESP32Manager:
                     await self._emit_stackchan_event(data)
 
                 elif msg_type == "listen":
+                    if self.voice_assistant is not None and device_id == self.voice_assistant.config.device_id:
+                        self.voice_assistant.on_event(data.get("state", ""), session_id, device_id, data)
+                        continue
                     # Device-driven listening start/stop notification
                     # (wake word, button press, LCD touch — anything
                     # that calls Application::ToggleChatState /
@@ -1042,6 +1048,9 @@ class ESP32Manager:
                             state, session_id,
                         )
 
+                elif msg_type == "abort":
+                    if self.voice_assistant is not None:
+                        self.voice_assistant.on_event("abort", session_id, device_id, data)
                 else:
                     logger.debug("ESP32 message type=%s (ignored)", msg_type)
 
@@ -1073,6 +1082,8 @@ class ESP32Manager:
             )
             disconnect_logged = True
         finally:
+            if self.voice_assistant is not None:
+                self.voice_assistant.on_event("disconnect", session_id, device_id)
             # If the device disconnected mid-capture, drop any partial
             # buffer rather than letting it leak into the next
             # connection's recording slot (mirrors the discard logic in
